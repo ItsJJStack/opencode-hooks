@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible problem with opencode-hooks.
+title: "[Bug]: "
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. Reproduction details help us find the cause faster.
+        Remove credentials, tokens, private hook commands, and personal information before posting logs.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What were you trying to do?
+      description: Describe your task and the hook you expected to run, not just the error.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Include the hook command, the `[opencode-hooks]` stderr output, and any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Provide the shortest reproducible steps, including the relevant `hooks.json` group (redacted) and sanitized sample input.
+      placeholder: |
+        1. Open a project with `.opencode/hooks.json` containing ...
+        2. Set `OPENCODE_HOOKS_TRUSTED_PROJECT` to ...
+        3. Run a tool call that matches ...
+        4. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: opencode-hooks version
+      description: The version of `@itsjjstack/opencode-hooks` installed, or write unknown.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runtime environment
+      description: Node.js version, OS, OpenCode CLI version, and the plugin SDK version if relevant.
+      placeholder: Node.js 24, Windows 11, OpenCode CLI 2.6.7, @opencode/plugin 2.6.6
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Relevant configuration (redacted)
+      description: Include the relevant `hooks.json` group with secrets removed. Never paste API keys, tokens, passwords, or absolute personal paths.
+    validations:
+      required: false

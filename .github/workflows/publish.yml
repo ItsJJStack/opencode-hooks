@@ -35,6 +35,14 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check npm auth (diagnostic)
+        run: |
+          # Confirm the token is usable without publishing. Masked output only.
+          echo "token length: ${#NODE_AUTH_TOKEN}"
+          npm whoami --registry=https://registry.npmjs.org/ || true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Publish
         run: npm publish --access public
         env:

@@ -131,8 +131,8 @@ the plugin itself:
 
 | Validation | Recorded result |
 |---|---|
-| Windows 11, Node.js 24 unit tests | 135/135 passed |
-| Linux Docker, Node.js 24 unit tests | 135/135 passed |
+| Windows 11, Node.js 24 unit tests | 139/139 passed |
+| Linux Docker, Node.js 24 unit tests | 139/139 passed |
 | Strict TypeScript validation | Passed |
 | Native PreToolUse and PostToolUse | Verified on Windows |
 | Native Stop and SubagentStop | Verified on Windows |

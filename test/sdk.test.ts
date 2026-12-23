@@ -249,23 +249,25 @@ test("registerToolHooks: PostToolUse registers only the after callback", async (
 
 // --------------------------------------------------------------- plugin ----
 
-const TRUST_ENV_VAR = "OPENCODE_HOOKS_TRUSTED_PROJECT";
-/** Deprecated compatibility alias, exercised by the migration tests below. */
-const TRUST_ENV_VAR_DEPRECATED = "OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT";
+/** Isolated home, so tests never read or write the developer's real trust file. */
+const TRUST_HOME = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-home-"));
+process.env.HOME = TRUST_HOME; // POSIX os.homedir()
+process.env.USERPROFILE = TRUST_HOME; // Windows os.homedir()
+const TRUST_FILE = path.join(TRUST_HOME, ".config", "opencode", "hooks-trust.json");
+test.after(() => rmSync(TRUST_HOME, { recursive: true, force: true }));
 
-/**
- * Set the trust env var to the canonical real path of `dir` for the duration of
- * `fn`, then restore the previous value. Windows temp dirs can differ in case
- * from the path the plugin sees; canonicalizing here mirrors the plugin's gate.
- */
+function writeTrustFile(text: string): void {
+  mkdirSync(path.dirname(TRUST_FILE), { recursive: true });
+  writeFileSync(TRUST_FILE, text);
+}
+
+/** List `dir` in the trust file for the duration of `fn`. */
 async function withTrustedProject(dir: string, fn: () => Promise<void>): Promise<void> {
-  const previous = process.env[TRUST_ENV_VAR];
-  process.env[TRUST_ENV_VAR] = realpathSync(dir);
+  writeTrustFile(JSON.stringify({ trustedProjects: [dir] }));
   try {
     await fn();
   } finally {
-    if (previous === undefined) delete process.env[TRUST_ENV_VAR];
-    else process.env[TRUST_ENV_VAR] = previous;
+    rmSync(TRUST_FILE, { force: true });
   }
 }
 
@@ -298,7 +300,7 @@ test("createPlugin: untrusted project with valid hooks.json registers no hooks",
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("createPlugin: trust env var pointing at a different project does not authorize", async () => {
+test("createPlugin: trust file listing only a different project does not authorize", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-untrusted-"));
   const other = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-other-"));
   writeValidHooks(dir);
@@ -313,31 +315,13 @@ test("createPlugin: trust env var pointing at a different project does not autho
   rmSync(other, { recursive: true, force: true });
 });
 
-test("createPlugin: non-absolute trust env var does not authorize", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-untrusted-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  const previous = process.env[TRUST_ENV_VAR];
-  process.env[TRUST_ENV_VAR] = "some/relative/project";
-  try {
-    await plugin.setup(ctx as any);
-  } finally {
-    if (previous === undefined) delete process.env[TRUST_ENV_VAR];
-    else process.env[TRUST_ENV_VAR] = previous;
-  }
-  assert.equal(ctx._hooks["execute.before"]?.length ?? 0, 0);
-  assert.equal(ctx._hooks["execute.after"]?.length ?? 0, 0);
-  rmSync(dir, { recursive: true, force: true });
-});
-
 test("createPlugin: configPath does not bypass the trust gate", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-untrusted-"));
   const file = path.join(dir, "custom-hooks.json");
   writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command" as const, command: nodeCmd("ok") }] }] } }));
   const ctx = fakeContext("/somewhere", { configPath: file });
   const plugin = createPlugin();
-  await plugin.setup(ctx as any); // no env var set: untrusted
+  await plugin.setup(ctx as any); // no trust file: untrusted
   assert.equal(ctx._hooks["execute.before"]?.length ?? 0, 0, "configPath must not bypass trust");
   rmSync(dir, { recursive: true, force: true });
 });
@@ -398,171 +382,100 @@ test("createPlugin: configPath option overrides the default location when truste
   rmSync(dir, { recursive: true, force: true });
 });
 
-// ------------------------------------- env var migration (Phase 5.5) ----
+// ------------------------------------------------------------ trust file ----
 
-/**
- * Set BOTH trust env vars to the given raw values for the duration of `fn`,
- * then restore the previous values. `null` means "leave that var untouched".
- * Used to exercise the canonical/deprecated precedence and fail-closed rules.
- */
-async function withBothTrustVars(canonical: string | null, legacy: string | null, fn: () => Promise<void>): Promise<void> {
-  const prevCanonical = process.env[TRUST_ENV_VAR];
-  const prevLegacy = process.env[TRUST_ENV_VAR_DEPRECATED];
-  if (canonical !== null) process.env[TRUST_ENV_VAR] = canonical;
-  if (legacy !== null) process.env[TRUST_ENV_VAR_DEPRECATED] = legacy;
-  try {
-    await fn();
-  } finally {
-    if (prevCanonical === undefined) delete process.env[TRUST_ENV_VAR];
-    else process.env[TRUST_ENV_VAR] = prevCanonical;
-    if (prevLegacy === undefined) delete process.env[TRUST_ENV_VAR_DEPRECATED];
-    else process.env[TRUST_ENV_VAR_DEPRECATED] = prevLegacy;
-  }
-}
-
-/** Delete both trust env vars for the duration of `fn`, then restore. */
-async function withoutBothTrustVars(fn: () => Promise<void>): Promise<void> {
-  const prevCanonical = process.env[TRUST_ENV_VAR];
-  const prevLegacy = process.env[TRUST_ENV_VAR_DEPRECATED];
-  delete process.env[TRUST_ENV_VAR];
-  delete process.env[TRUST_ENV_VAR_DEPRECATED];
-  try {
-    await fn();
-  } finally {
-    if (prevCanonical === undefined) delete process.env[TRUST_ENV_VAR];
-    else process.env[TRUST_ENV_VAR] = prevCanonical;
-    if (prevLegacy === undefined) delete process.env[TRUST_ENV_VAR_DEPRECATED];
-    else process.env[TRUST_ENV_VAR_DEPRECATED] = prevLegacy;
-  }
-}
-
-test("createPlugin: canonical OPENCODE_HOOKS_TRUSTED_PROJECT authorizes the trusted project", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
+/** Run `setup` on a fresh project with valid hooks; return the context and stderr lines. */
+async function setupWithTrustFile(content: (dir: string) => string | null) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-trust-"));
   writeValidHooks(dir);
   const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  await withoutBothTrustVars(async () => {
-    await withBothTrustVars(realpathSync(dir), null, async () => {
-      const cleanup = await plugin.setup(ctx as any);
-      assert.equal(ctx._hooks["execute.before"].length, 1, "canonical var alone must authorize");
-      assert.equal(ctx._hooks["execute.after"].length, 1);
-      if (typeof cleanup === "function") await cleanup();
-    });
-  });
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("createPlugin: deprecated OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT still authorizes (compatibility alias)", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  await withoutBothTrustVars(async () => {
-    await withBothTrustVars(null, realpathSync(dir), async () => {
-      const cleanup = await plugin.setup(ctx as any);
-      assert.equal(ctx._hooks["execute.before"].length, 1, "deprecated alias alone must still authorize");
-      assert.equal(ctx._hooks["execute.after"].length, 1);
-      if (typeof cleanup === "function") await cleanup();
-    });
-  });
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("createPlugin: canonical and deprecated vars agreeing authorize exactly once", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  await withoutBothTrustVars(async () => {
-    await withBothTrustVars(realpathSync(dir), realpathSync(dir), async () => {
-      const cleanup = await plugin.setup(ctx as any);
-      assert.equal(ctx._hooks["execute.before"].length, 1, "agreeing vars must authorize (not double-register)");
-      assert.equal(ctx._hooks["execute.after"].length, 1);
-      if (typeof cleanup === "function") await cleanup();
-    });
-  });
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("createPlugin: canonical wins when both vars are set to different projects", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  const other = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-other-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  // Canonical points at `dir` (the real project); the deprecated alias points
-  // elsewhere. The two values CONFLICT, so the gate must fail closed.
-  await withoutBothTrustVars(async () => {
-    await withBothTrustVars(realpathSync(dir), realpathSync(other), async () => {
-      await plugin.setup(ctx as any);
-    });
-  });
-  assert.equal(ctx._hooks["execute.before"]?.length ?? 0, 0, "conflicting vars must fail closed, not fall back to either value");
-  assert.equal(ctx._hooks["execute.after"]?.length ?? 0, 0);
-  assert.equal(ctx._registrations.length, 0);
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(other, { recursive: true, force: true });
-});
-
-test("createPlugin: conflicting vars where the deprecated one matches the project still fail closed", async () => {
-  // The deprecated alias points at the current project, but the canonical var
-  // points elsewhere. They conflict, so the gate fails closed even though the
-  // alias alone would have authorized — a stale pair must never activate.
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  const other = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-other-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  await withoutBothTrustVars(async () => {
-    await withBothTrustVars(realpathSync(other), realpathSync(dir), async () => {
-      await plugin.setup(ctx as any);
-    });
-  });
-  assert.equal(ctx._hooks["execute.before"]?.length ?? 0, 0, "conflicting vars must fail closed regardless of which value matches");
-  assert.equal(ctx._hooks["execute.after"]?.length ?? 0, 0);
-  assert.equal(ctx._registrations.length, 0);
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(other, { recursive: true, force: true });
-});
-
-test("createPlugin: both vars unset registers no hooks", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
-  await withoutBothTrustVars(async () => {
-    await plugin.setup(ctx as any);
-  });
-  assert.equal(ctx._hooks["execute.before"]?.length ?? 0, 0);
-  assert.equal(ctx._hooks["execute.after"]?.length ?? 0, 0);
-  assert.equal(ctx._registrations.length, 0);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("createPlugin: conflicting vars are reported to stderr", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-migration-"));
-  const other = mkdtempSync(path.join(os.tmpdir(), "opencode-hooks-other-"));
-  writeValidHooks(dir);
-  const ctx = fakeContext(dir);
-  const plugin = createPlugin();
   const errors: string[] = [];
   const origError = console.error;
   console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
   try {
-    await withoutBothTrustVars(async () => {
-      await withBothTrustVars(realpathSync(dir), realpathSync(other), async () => {
-        await plugin.setup(ctx as any);
-      });
-    });
+    const text = content(dir);
+    if (text !== null) writeTrustFile(text);
+    await createPlugin().setup(ctx as any);
   } finally {
     console.error = origError;
+    rmSync(TRUST_FILE, { force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
-  assert.ok(
-    errors.some((e) => /fail closed/.test(e)),
-    "a conflicting trust env pair must be reported to stderr",
-  );
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(other, { recursive: true, force: true });
+  return { dir, ctx, errors };
+}
+
+test("trust file: authorizes a project listed among several, skipping paths that no longer exist", async () => {
+  const { ctx, errors } = await setupWithTrustFile((dir) =>
+    JSON.stringify({ trustedProjects: [path.join(TRUST_HOME, "deleted-project"), os.tmpdir(), dir] }));
+  assert.equal(ctx._hooks["execute.before"]?.length, 1);
+  assert.equal(ctx._hooks["execute.after"]?.length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("trust file: trusting a parent directory does not trust its subdirectories", async () => {
+  const { ctx } = await setupWithTrustFile(() => JSON.stringify({ trustedProjects: [os.tmpdir()] }));
+  assert.equal(ctx._registrations.length, 0);
+});
+
+test("trust file: missing file registers nothing and says which file and project are involved", async () => {
+  const { dir, ctx, errors } = await setupWithTrustFile(() => null);
+  assert.equal(ctx._registrations.length, 0);
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].includes(TRUST_FILE) && errors[0].includes(dir), errors[0]);
+});
+
+for (const [name, text, message] of [
+  ["invalid JSON", "{not json", /could not read/],
+  ["a null root", "null", /trustedProjects/],
+  ["a missing list", "{}", /trustedProjects/],
+  ["a string instead of a list", JSON.stringify({ trustedProjects: os.tmpdir() }), /trustedProjects/],
+] as const) {
+  test(`trust file: ${name} fails closed and is reported`, async () => {
+    const { ctx, errors } = await setupWithTrustFile(() => text);
+    assert.equal(ctx._registrations.length, 0);
+    assert.ok(errors.some((e) => message.test(e)), errors.join("\n"));
+  });
+}
+
+for (const [name, entry] of [["relative", "some/relative/project"], ["non-string", 42]] as const) {
+  test(`trust file: a ${name} entry invalidates the whole file`, async () => {
+    const { ctx, errors } = await setupWithTrustFile((dir) => JSON.stringify({ trustedProjects: [dir, entry] }));
+    assert.equal(ctx._registrations.length, 0);
+    assert.ok(errors.some((e) => /absolute paths/.test(e)), errors.join("\n"));
+  });
+}
+
+test("trust file: a trust file shipped inside the project does not authorize it", async () => {
+  const { ctx } = await setupWithTrustFile((dir) => {
+    writeFileSync(path.join(dir, ".opencode", "hooks-trust.json"), JSON.stringify({ trustedProjects: [dir] }));
+    return null;
+  });
+  assert.equal(ctx._registrations.length, 0);
+});
+
+test("trust file: the removed environment variables no longer authorize", async () => {
+  const names = ["OPENCODE_HOOKS_TRUSTED_PROJECT", "OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT"];
+  const previous = names.map((name) => process.env[name]);
+  try {
+    const { ctx } = await setupWithTrustFile((dir) => {
+      for (const name of names) process.env[name] = realpathSync(dir);
+      return null;
+    });
+    assert.equal(ctx._registrations.length, 0);
+  } finally {
+    names.forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name];
+      else process.env[name] = previous[i];
+    });
+  }
+});
+
+test("trust file: an untrusted project without hooks.json is silent", async () => {
+  const { errors } = await setupWithTrustFile((dir) => {
+    rmSync(path.join(dir, ".opencode", "hooks.json"));
+    return null;
+  });
+  assert.deepEqual(errors, []);
 });
 
 // ------------------------------------------- transactional registration ----

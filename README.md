@@ -35,9 +35,9 @@ conventional root entry (`index.ts` here), so no `exports` map, `main`, or
    the plugin option `configPath` at another location). A missing file is a
    clean no-op.
 4. Activate trust explicitly (see "Trust / trusted activation" below):
-   set `OPENCODE_HOOKS_TRUSTED_PROJECT` to the **absolute path** of the
-   authorized project, in the shell/host environment only. Without it, the
-   plugin registers **nothing**, no matter what the config says.
+   list the **absolute path** of the project in your user-level
+   `~/.config/opencode/hooks-trust.json`. Without it, the plugin registers
+   **nothing**, no matter what the config says.
 
 ## Runtime and version requirements
 
@@ -302,47 +302,35 @@ affects the already-completed call.
 authorization: a repository that ships such a file is untrusted until the user
 explicitly opts in.
 
-Opt-in is the user-controlled environment variable
-`OPENCODE_HOOKS_TRUSTED_PROJECT`, set **outside** the project (in the
-shell or host environment, never in a file the repo ships). It holds an
-**absolute path** to the authorized project. The plugin registers hooks only
-when:
+Opt-in is the user-level file `~/.config/opencode/hooks-trust.json`
+(`%USERPROFILE%\.config\opencode\hooks-trust.json` on Windows). It lives
+**outside** every project, so no repo can ship it:
 
-1. the env var is set to a non-empty absolute path, **and**
-2. the current project directory (`context.location.directory`) resolves —
-   via `realpath`, following symlinks and normalizing case — to that same path.
+```json
+{
+  "trustedProjects": ["/home/me/project-a", "C:/work/project-b"]
+}
+```
 
-If either check fails, **no hooks are registered**, regardless of config
-contents. The `configPath` plugin option does **not** bypass this gate: it only
-relocates where the config is read from, never whether the project is trusted.
+The plugin registers hooks only when the current project directory
+(`context.location.directory`) resolves - via `realpath`, following symlinks
+and normalizing case - to the same path as one of the entries. Each entry
+authorizes that exact directory: subdirectories are not included and wildcards
+are not supported.
 
-#### Package identity migration (Phase 5.5)
+Otherwise **no hooks are registered**, regardless of config contents:
 
-The trusted-project environment variable was renamed as part of rebranding the
-plugin to the `@itsjjstack/opencode-hooks` package identity:
+- If the project has a hook config but is not listed, the plugin reports the
+  project and the trust file path to stderr.
+- If the trust file is unreadable, is not valid JSON, or `trustedProjects` is not
+  an array of absolute paths, the plugin reports it and trusts **nothing**. One
+  invalid entry invalidates the whole file.
 
-- **Canonical:** `OPENCODE_HOOKS_TRUSTED_PROJECT` — use this one.
-- **Deprecated compatibility alias:**
-  `OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT` — still honored, but only as a
-  fallback while the canonical variable is absent or empty.
-
-Precedence and fail-closed rule:
-
-- If **only** the canonical variable is set, it authorizes (subject to the
-  absolute-path and canonical-path checks above).
-- If **only** the deprecated alias is set, it authorizes the same way — old
-  setups keep working unchanged.
-- If **both** are set to the **same** value, the project is trusted (they agree;
-  no double registration happens — the gate reads one value).
-- If **both** are set to **different** values, the gate **fails closed**:
-  neither value is used and **no hooks are registered**. A conflicting pair is
-  reported to stderr (`[opencode-hooks] ... fail closed`). This is deliberate:
-  a stale or half-migrated environment must never silently authorize hooks.
-
-Set `OPENCODE_HOOKS_TRUSTED_PROJECT` and remove
-`OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT` from your environment to complete the
-migration. Leaving the deprecated alias in place is safe only while it matches
-the canonical value (or the canonical one is unset).
+The `configPath` plugin option does **not** bypass this gate: it only relocates
+where the hook config is read from, never whether the project is trusted. The
+trust file location is fixed and cannot be changed by a plugin option, because
+a project's own `opencode.jsonc` could then authorize itself. The file is read
+when the plugin loads; after editing it, reload OpenCode.
 
 #### Directory migration
 
@@ -365,9 +353,9 @@ this directory is unaffected by the rename (no absolute paths are baked in).
 
 Limitations:
 
-- The env var is only as trustworthy as whatever sets the process environment.
-  Anything able to set it can already execute code, so this is an explicit,
-  user-owned gate — not a sandbox or an isolation boundary.
+- The trust file is only as trustworthy as your user account. Anything able to
+  write to your home directory can already execute code, so this is an explicit,
+  user-owned gate - not a sandbox or an isolation boundary.
 - Canonical-path matching means a symlinked or case-different path that resolves
   to the authorized directory is accepted; a path that resolves elsewhere is not.
 - This gate does **not** replace OpenCode's native permission system; it only
@@ -606,9 +594,9 @@ Claude Code hooks implementation. Differences:
 - **`question_prompt` maps only to `form.created`.** No verified
   `question.asked`-style contract exists in the installed SDK.
 - **Timeout behavior for PreToolUse is plugin policy**, not an SDK feature.
-- **The trust gate is user-owned, not a sandbox.** The env var is only as
-  trustworthy as whatever sets the process environment; it does not replace
-  OpenCode's native permission system.
+- **The trust gate is user-owned, not a sandbox.** The trust file is only as
+  trustworthy as your user account; it does not replace OpenCode's native
+  permission system.
 
 ## Verified platforms
 
@@ -616,14 +604,14 @@ Validation here is **unit-level**: the full test suite and the strict
 TypeScript check. Native OpenCode integration was verified separately through
 the host CLI (see "Native integration validation" below).
 
-- **Windows 11, Node 24:** full unit-test suite (**135 tests**) and
+- **Windows 11, Node 24:** full unit-test suite (**139 tests**) and
   `tsc --noEmit` pass, including the process-tree timeout test. The test
   proves the grandchild really started (it marks itself before its work),
   watches past the grandchild's completion time, and has a negative control:
   run without a timeout, the same fixture *does* finish its work. Weakening
   the kill to shell-only was also confirmed to make that test fail, so it is
   not vacuous.
-- **Linux (Docker), Node 24:** the same full unit-test suite (**135 tests**)
+- **Linux (Docker), Node 24:** the same full unit-test suite (**139 tests**)
   passes, including the POSIX process-group timeout path
   (`detached` + `kill(-pgid, SIGKILL)`). Strict `tsc --noEmit` passes as well.
   This is **unit-test validation only** — it exercises `src/runner.ts` and the
@@ -644,7 +632,7 @@ Unit-level (reproducible):
 
 ```
 npm test
-# 135 tests, 135 pass, 0 fail, 0 skipped
+# 139 tests, 139 pass, 0 fail, 0 skipped
 
 npm run typecheck
 # exits 0 (clean, local TypeScript devDependency)

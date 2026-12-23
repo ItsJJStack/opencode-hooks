@@ -16,13 +16,12 @@ First public release of **OpenCode Hooks** (`@itsjjstack/opencode-hooks`): a Cla
 - Typed, validated configuration: `.opencode/hooks.json` (or the `configPath` option) with per-path actionable errors; missing file is a clean no-op; invalid config yields no hooks. Only `type: "command"` hooks (max 20 per group, timeout default 10 s / cap 300 s).
 - Matcher semantics: case-insensitive full-string matching; regex by default, with `glob` and `auto` selector; malformed patterns rejected at config load.
 - Hardened subprocess runner: platform-shell execution, payload via stdin JSON, 1 MiB per-stream output caps, exit 0 = success / exit 2 = blocked / other = failure, timeout kills the whole process tree. The runner never throws and never settles twice.
-- Explicit trusted-project activation: hooks register only when the trusted-project env var holds an absolute path that canonicalizes (realpath) to the project directory. A `hooks.json` file alone never activates hooks; `configPath` never bypasses the gate.
+- Explicit trusted-project activation: hooks register only when the user-level `~/.config/opencode/hooks-trust.json` lists an absolute path that canonicalizes (realpath) to the project directory. A missing or invalid trust file trusts nothing, and an untrusted project that has a hook config is reported to stderr. A `hooks.json` file alone never activates hooks; `configPath` never bypasses the gate.
 - Transactional registration: all-or-nothing across all events, with dispose-all rollback on partial failure.
 - Bounded memory: per-session completion state (256 entries) and dedupe sets (1000 keys each) evict oldest-first.
 - GitHub Actions workflow that publishes the package to npm on every merge to `main`, gated by `npm test` and `npm run typecheck`.
 - `typecheck` script using the repo-local TypeScript devDependency (`typescript@^5.9.3`); CI no longer depends on an external tsc.
 - `CONTRIBUTING.md`, `SECURITY.md` and `VERSIONING.md`.
-- Seven migration tests for the trusted-project environment variable precedence and fail-closed rule.
 
 ### Known limitations
 
@@ -31,6 +30,6 @@ First public release of **OpenCode Hooks** (`@itsjjstack/opencode-hooks`): a Cla
 - Delivery order between the idle hook and the execution-event stream is not guaranteed; uncorrelated events are skipped and reported, never guessed.
 - No completion fires for failed/interrupted sessions; background work suppresses completions until it finishes.
 - `question_prompt` maps only to `form.created`; hooks never act on the user's behalf.
-- The trust gate is user-owned (environment variable), not a sandbox; it does not replace OpenCode's native permission system.
+- The trust gate is user-owned (`hooks-trust.json` in the user's home), not a sandbox; it does not replace OpenCode's native permission system.
 
 [0.1.0]: https://github.com/itsJJStack/opencode-hooks/releases/tag/v0.1.0

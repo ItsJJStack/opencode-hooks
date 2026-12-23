@@ -26,8 +26,9 @@ import { parseConfigFile } from "./config.ts";
 import type { HookRunResult } from "./runner.ts";
 import { runHook } from "./runner.ts";
 import { compileMatcher } from "./matcher.ts";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve, isAbsolute } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve, isAbsolute } from "node:path";
 
 // ---------------------------------------------------------------- config ----
 
@@ -851,26 +852,21 @@ function notificationMessage(eventType: string, data: Record<string, unknown>): 
  *
  * A project-local `hooks.json` must NOT activate command execution by mere
  * existence: a repo that merely contains the file is untrusted until the user
- * opts in. The opt-in is the env var `OPENCODE_HOOKS_TRUSTED_PROJECT` (the
- * canonical name under the `@itsjjstack/opencode-hooks` identity), a value the
- * user controls outside the project (set in the shell/host env, not in any file
- * the repo ships). It holds an absolute path identifying the authorized
- * project. Hooks run only when this plugin's current project
- * (`context.location.directory`) canonicalizes to the same path as the env var.
+ * opts in. The opt-in is the user-level `~/.config/opencode/hooks-trust.json`,
+ * which no repo ships: `{ "trustedProjects": ["<absolute path>", ...] }`. Hooks
+ * run only when this plugin's current project (`context.location.directory`)
+ * canonicalizes to the same path as one of the entries.
  *
- * The previous name `OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT` is kept as a
- * deprecated compatibility alias. When BOTH are set, the canonical one wins;
- * if the two disagree (different values) the gate FAILS CLOSED — neither value
- * authorizes, so a stale/conflicting pair can never silently activate hooks.
+ * The location is deliberately fixed: a plugin option could be set by the
+ * project's own `opencode.jsonc`, letting a repo authorize itself.
  *
- * Limitations (documented in README "Trust"): the env var is only as trustworthy
- * as the environment that sets it — anything able to set the process env can
- * already run code, so this is a deliberate, explicit gate, not a sandbox. It
- * does not replace OpenCode's native permissions.
+ * Limitations (documented in README "Trust"): anything able to write the user's
+ * home can already run code, so this is a deliberate, explicit gate, not a
+ * sandbox. It does not replace OpenCode's native permissions.
  */
-const TRUST_ENV_VAR = "OPENCODE_HOOKS_TRUSTED_PROJECT";
-/** Deprecated compatibility alias for the canonical trusted-project env var. */
-const TRUST_ENV_VAR_DEPRECATED = "OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT";
+function trustFilePath(): string {
+  return join(homedir(), ".config", "opencode", "hooks-trust.json");
+}
 
 /** Resolve `p` to an absolute, symlink- and case-normalized real path. */
 function canonicalize(p: string): string {
@@ -878,53 +874,37 @@ function canonicalize(p: string): string {
 }
 
 /**
- * Resolve the trusted-project opt-in from the environment. Returns the
- * authorized absolute path, or `null` when the project is not trusted:
- *
- * - canonical `OPENCODE_HOOKS_TRUSTED_PROJECT` wins when it is a non-empty
- *   absolute path;
- * - the deprecated `OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT` alias is honored
- *   only when the canonical var is absent or empty;
- * - when BOTH vars are set to DIFFERENT values (after trimming), the gate
- *   fails closed and returns `null` — a conflicting pair never authorizes;
- * - a missing, empty, or non-absolute value yields `null` (untrusted).
+ * Read the trusted project paths. A missing file trusts nothing; an unreadable
+ * or invalid one is reported and also trusts nothing (fail closed).
  */
-function resolveTrustedProject(): string | null {
-  const read = (name: string): string | undefined => {
-    const raw = process.env[name];
-    if (typeof raw !== "string") return undefined;
-    const trimmed = raw.trim();
-    return trimmed === "" ? undefined : trimmed;
-  };
-  const canonical = read(TRUST_ENV_VAR);
-  const legacy = read(TRUST_ENV_VAR_DEPRECATED);
-  if (canonical !== undefined && legacy !== undefined && canonical !== legacy) {
-    // Conflicting values: fail closed. Report so a stale pair is diagnosable.
-    console.error(`[opencode-hooks] ${TRUST_ENV_VAR} and ${TRUST_ENV_VAR_DEPRECATED} are set to different values — refusing to trust the project (fail closed).`);
-    return null;
+function loadTrustedProjects(file: string): readonly string[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    if ((e as { code?: string }).code !== "ENOENT") {
+      console.error(`[opencode-hooks] could not read ${file}: ${(e as Error).message}`);
+    }
+    return [];
   }
-  const authorized = canonical ?? legacy;
-  if (authorized === undefined) return null;
-  if (!isAbsolute(authorized)) return null; // must be absolute; no CWD-relative tricks
-  return authorized;
+  const projects = (raw as { trustedProjects?: unknown } | null)?.trustedProjects;
+  if (!Array.isArray(projects) || !projects.every((p) => typeof p === "string" && isAbsolute(p))) {
+    console.error(`[opencode-hooks] ${file}: 'trustedProjects' must be an array of absolute paths`);
+    return [];
+  }
+  return projects;
 }
 
-/**
- * Return true only when the project is explicitly trusted via the env var and
- * the current project directory matches the authorized absolute path. A missing
- * or non-absolute env value, a conflicting pair of env values, or a mismatch
- * yields false (untrusted).
- */
-function isTrustedProject(context: Context): boolean {
-  const authorized = resolveTrustedProject();
-  if (authorized === null) return false;
-  try {
-    const projectDir = context.location.directory;
-    return canonicalize(projectDir) === canonicalize(authorized);
-  } catch {
-    // Either path cannot be resolved (not a dir, gone, etc.): treat as untrusted.
-    return false;
-  }
+/** True only when the current project directory is listed in the trust file. */
+function isTrustedProject(context: Context, trustFile: string): boolean {
+  const matches = (dir: string, project: string): boolean => {
+    try {
+      return canonicalize(dir) === canonicalize(project);
+    } catch {
+      return false; // Either path cannot be resolved (gone, etc.): no match.
+    }
+  };
+  return loadTrustedProjects(trustFile).some((p) => matches(context.location.directory, p));
 }
 
 /**
@@ -934,11 +914,9 @@ function isTrustedProject(context: Context): boolean {
  * hooks. Invalid config is reported to stderr and yields no hooks; a missing
  * config registers none.
  *
- * Trust: hooks only execute when BOTH gates pass — (1) the project is explicitly
- * trusted via `OPENCODE_HOOKS_TRUSTED_PROJECT` (or the deprecated
- * `OPENCODE_CLAUDE_HOOKS_TRUSTED_PROJECT` alias, when they do not conflict)
- * matching the current project, and (2) the config file exists at a location
- * the user controls
+ * Trust: hooks only execute when BOTH gates pass — (1) the project is listed in
+ * the user-level `~/.config/opencode/hooks-trust.json`, and (2) the config file
+ * exists
  * (`<project>/.opencode/hooks.json` or an explicit `configPath` option). Mere
  * file existence is never proof of authorization; `configPath` does not bypass
  * the trust gate. The installed `@opencode/plugin` SDK exposes no trust signal
@@ -954,11 +932,15 @@ export function createPlugin(): PluginSpec {
   return {
     id: "opencode-hooks",
     setup: async (context: Context) => {
-      if (!isTrustedProject(context)) {
+      const configPath = resolveConfigPath(context);
+      const trustFile = trustFilePath();
+      if (!isTrustedProject(context, trustFile)) {
         // Untrusted project: register nothing, regardless of config contents.
+        if (existsSync(configPath)) {
+          console.error(`[opencode-hooks] hooks are disabled: ${context.location.directory} is not listed in 'trustedProjects' of ${trustFile}`);
+        }
         return;
       }
-      const configPath = resolveConfigPath(context);
       const loaded = loadConfigFile(configPath);
       if (!loaded.ok) {
         for (const err of loaded.errors) {

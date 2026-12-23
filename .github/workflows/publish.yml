@@ -37,8 +37,10 @@ jobs:
 
       - name: Check npm auth (diagnostic)
         run: |
-          # Confirm the token is usable without publishing. Masked output only.
+          # Confirm the token is usable without publishing. Only the prefix and
+          # length are printed (non-sensitive); the full token stays masked.
           echo "token length: ${#NODE_AUTH_TOKEN}"
+          echo "token prefix: ${NODE_AUTH_TOKEN:0:4}"
           npm whoami --registry=https://registry.npmjs.org/ || true
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

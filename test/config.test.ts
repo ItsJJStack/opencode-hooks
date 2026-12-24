@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseConfig, parseConfigFile, effectiveTimeout, DEFAULT_TIMEOUT_MS, HOOK_EVENTS } from "../src/config.ts";
+import { UNSUPPORTED_CLAUDE_EVENTS, parseConfig, parseConfigFile, effectiveTimeout, DEFAULT_TIMEOUT_MS, HOOK_EVENTS } from "../src/config.ts";
 import { createMatcher, validateMatcher } from "../src/matcher.ts";
 
 test("parseConfig accepts a valid Claude Code style config", () => {
@@ -31,7 +31,7 @@ test("parseConfig accepts a valid Claude Code style config", () => {
   assert.equal(result.config.hooks.Stop?.[0].hooks[0].timeout, undefined);
 });
 
-test("parseConfig accepts all five lifecycle events", () => {
+test("parseConfig accepts every supported event", () => {
   const raw = {
     hooks: Object.fromEntries(
       HOOK_EVENTS.map((event) => [event, [{ hooks: [{ type: "command", command: "true" }] }]]),
@@ -52,6 +52,21 @@ test("parseConfig rejects unknown hook events", () => {
   const result = parseConfig({ hooks: { ToolUse: [{ hooks: [{ type: "command", command: "true" }] }] } });
   assert.equal(result.ok, false);
   assert.match(result.errors[0].message, /unknown hook event/);
+});
+
+test("parseConfig says when a Claude Code event has no OpenCode equivalent", () => {
+  for (const event of UNSUPPORTED_CLAUDE_EVENTS) {
+    const result = parseConfig({ hooks: { [event]: [{ hooks: [{ type: "command", command: "true" }] }] } });
+    assert.equal(result.ok, false);
+    assert.match(result.errors[0].message, /no OpenCode equivalent/);
+  }
+});
+
+test("parseConfig rejects a PreCompact matcher, which could not be honoured", () => {
+  const parse = (matcher?: string) => parseConfig({ hooks: { PreCompact: [{ matcher, hooks: [{ type: "command", command: "true" }] }] } });
+  assert.match(parse("manual").errors[0].message, /does not support a matcher/);
+  assert.equal(parse("*").ok, true);
+  assert.equal(parse().ok, true);
 });
 
 test("parseConfig rejects non-array hook groups", () => {

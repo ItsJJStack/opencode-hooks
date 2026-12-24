@@ -7,7 +7,7 @@ OpenCode Hooks follows [Semantic Versioning 2.0.0](https://semver.org/). Choose 
 Consumers can rely on the following interfaces as documented in the [README](README.md) for their installed version:
 
 - **Hook configuration:** the `.opencode/hooks.json` format (or the `configPath` plugin option) — hook group shape, `matcher`/`matcherType` semantics, `type: "command"` hooks, and timeout rules (default 10 s, cap 300 s, max 20 hooks per group).
-- **Lifecycle events:** the names, payload contracts, and blocking semantics of `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, and `SubagentStop`, including the `permission_prompt` and `question_prompt` notification mappings.
+- **Lifecycle events:** the names, payload contracts, and blocking semantics of every event listed in the README, including the `permission_prompt` and `question_prompt` notification mappings.
 - **Trusted activation:** the location and format of `~/.config/opencode/hooks-trust.json` (`trustedProjects`, an array of absolute paths), and its fail-closed behavior when it is missing or invalid.
 - **Subprocess contract:** stdin JSON payload, stdout/stderr capture with caps, exit-code classification (0 = success, 2 = blocked, other = failure), and timeout behavior that kills the whole process tree.
 

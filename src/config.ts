@@ -10,7 +10,8 @@
  *   }
  * }
  *
- * `matcher` matches a tool name (PreToolUse/PostToolUse) or is omitted for lifecycle events.
+ * `matcher` matches a tool name for tool events and an event-specific value (for example
+ * the SessionStart source) for lifecycle events; see the README for the value per event.
  * `matcherType` selects the interpretation of `matcher`: "regex" (default), "glob",
  * or "auto" (glob when the pattern has glob metacharacters, regex otherwise).
  * `timeout` is in milliseconds; default DEFAULT_TIMEOUT_MS.
@@ -19,14 +20,61 @@
 import { validateMatcher, type MatcherType } from "./matcher.ts";
 
 export const HOOK_EVENTS = [
+  // Claude Code events
+  "SessionStart",
+  "UserPromptSubmit",
   "PreToolUse",
+  "PermissionRequest",
   "PostToolUse",
+  "PostToolUseFailure",
   "Notification",
-  "Stop",
+  "SubagentStart",
   "SubagentStop",
+  "Stop",
+  "StopFailure",
+  "Interrupt",
+  "PreCompact",
+  "PostCompact",
+  "PostModelSwitch",
+  "FileChanged",
+  "ConfigChange",
+  "CwdChanged",
+  "Elicitation",
+  "ElicitationResult",
+  "SessionEnd",
+  // OpenCode-only events
+  "SessionFork",
+  "SessionRename",
+  "SessionRevert",
+  "AgentSwitch",
+  "RetryScheduled",
+  "SkillActivated",
+  "BranchChanged",
+  "McpStatusChanged",
+  "ShellStarted",
+  "ShellEnded",
 ] as const;
 
 export type HookEvent = (typeof HOOK_EVENTS)[number];
+
+/** Claude Code events that OpenCode gives a plugin no faithful way to observe. */
+export const UNSUPPORTED_CLAUDE_EVENTS = [
+  "Setup",
+  "UserPromptExpansion",
+  "PreSkillShellCommand",
+  "PermissionDenied",
+  "PostToolBatch",
+  "MessageDisplay",
+  "TaskCreated",
+  "TaskCompleted",
+  "TeammateIdle",
+  "InstructionsLoaded",
+  "DirectoryAdded",
+  "WorktreeCreate",
+  "WorktreeRemove",
+  "PreModelSwitch",
+] as const;
+const UNSUPPORTED_SET = new Set<string>(UNSUPPORTED_CLAUDE_EVENTS);
 
 export interface CommandHook {
   readonly type: "command";
@@ -81,6 +129,10 @@ export function parseConfig(raw: unknown): ConfigResult {
 
   const parsed: Partial<Record<HookEvent, readonly HookGroup[]>> = {};
   for (const [eventKey, groups] of Object.entries(hooksObj as Record<string, unknown>)) {
+    if (UNSUPPORTED_SET.has(eventKey)) {
+      errors.push({ path: `hooks.${eventKey}`, message: `'${eventKey}' is a Claude Code event with no OpenCode equivalent; remove it` });
+      continue;
+    }
     if (!EVENT_SET.has(eventKey)) {
       errors.push({ path: `hooks.${eventKey}`, message: `unknown hook event '${eventKey}'; expected one of ${HOOK_EVENTS.join(", ")}` });
       continue;
@@ -117,6 +169,12 @@ export function parseConfig(raw: unknown): ConfigResult {
         const problem = validateMatcher(matcher.trim(), resolvedType ?? "regex");
         if (problem !== null) {
           errors.push({ path: `${groupPath}.matcher`, message: problem });
+        } else if (event === "PreCompact" && matcher.trim() !== "" && matcher.trim() !== "*") {
+          // Ignoring it would run a "manual"-only hook on every compaction.
+          errors.push({
+            path: `${groupPath}.matcher`,
+            message: "PreCompact does not support a matcher: OpenCode does not tell the hook whether a compaction is manual or auto",
+          });
         }
       }
       const hooksList = g.hooks;

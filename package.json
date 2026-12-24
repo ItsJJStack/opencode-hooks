@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test --test-timeout=20000 --test-reporter=spec test/config.test.ts test/matcher.test.ts test/runner.test.ts test/sdk.test.ts",
+    "test": "node --test --test-timeout=20000 --test-reporter=spec test/config.test.ts test/matcher.test.ts test/runner.test.ts test/sdk.test.ts test/lifecycle.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepublishOnly": "npm test"
   },

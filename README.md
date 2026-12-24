@@ -9,15 +9,14 @@
 
 # OpenCode Hooks (`@itsjjstack/opencode-hooks`)
 
-Typed configuration, matchers, a hardened subprocess runner, and a thin OpenCode
-SDK integration that registers `PreToolUse` / `PostToolUse` / `Notification` /
-`Stop` / `SubagentStop` hooks.
+Claude Code-compatible hooks for OpenCode: run your own commands on 31 events,
+such as a session starting, a prompt being submitted, a tool running, a
+permission being requested or the agent stopping. Hooks can block, approve, or add context where
+OpenCode allows it. See "Events" for the full list.
 
-This is the first release (`0.1.0`): the feature set is complete, the full
-unit-test suite passes on Windows and Linux, and the native lifecycle contracts
-were verified against OpenCode CLI 2.6.7 / `@opencode/plugin@2.6.6`. See
-`CHANGELOG.md` for the release notes and the "Validation" section below for what
-was actually exercised.
+This is the first release (`0.1.0`), verified against OpenCode CLI 2.6.7 /
+`@opencode/plugin@2.6.6`. See `CHANGELOG.md` for the release notes and "Verified
+platforms" for what was actually exercised.
 
 ## Installation
 
@@ -58,30 +57,87 @@ conventional root entry and OpenCode loads the directory as-is.
 The plugin registers hooks on the OpenCode plugin API
 (`@opencode/plugin@2.6.6`, version-matched to the CLI):
 
-- **`execute.before`** is the `PreToolUse` hook. The hook dispatcher runs the
-  matching command hooks; if any exits with code 2 (or times out), the callback
-  throws, which fails the tool call alone — the documented block lever
-  ("Only execute.before may reject a call"). The thrown message carries the
-  hook's stderr (then stdout) as feedback.
-- **`execute.after`** is the `PostToolUse` hook. It is informational only: the
-  callback never throws and never mutates `result`/`error`, so the tool outcome
-  is preserved. Hook feedback is captured but does not alter the call.
-- **`context.event.subscribe`** is the `Notification` hook. One subscription
-  covers both supported native events; each event is mapped to a
-  `notification_type`, groups are matched against that type, and matching hooks
-  run sequentially in config order. Informational only — see below.
-- **`context.event.subscribe` + `context.session.hook("experimental.idle", cb)`**
-  together drive the `Stop` / `SubagentStop` hooks. The event stream carries the
-  native `session.execution.started|succeeded|failed|interrupted` events (each
-  with a native `id` and a durable aggregate/sequence); the idle hook records
-  whether background work is still pending for the session's current execution
-  round. A completion is dispatched only when the round, the idle eligibility,
-  and the success event all line up. See below for the verified contract and its
-  limits.
+| SDK surface | Events |
+|---|---|
+| `tool.hook("execute.before")` | `PreToolUse` |
+| `tool.hook("execute.after")` | `PostToolUse`, `PostToolUseFailure` |
+| `permission.hook("evaluate")` | `PermissionRequest` |
+| `session.hook("prompt")` | `UserPromptSubmit` |
+| `session.hook("compaction")` | `PreCompact` |
+| `session.hook("experimental.step")` | `SessionStart`, `SubagentStart`, and delivery of all added context |
+| `session.hook("experimental.idle")` | `Stop`, `SubagentStop` |
+| `event.subscribe` | `Notification` and every informational event |
 
-The hook *dispatcher* (`src/sdk.ts`) is plain logic over the config, matcher,
-and runner, so it is testable without an SDK. The adapters only wire it to
-`context.tool.hook` and `context.event.subscribe`.
+### Events
+
+"Context" means the hook can add text the model sees.
+
+| Event | Matcher | Event-specific payload | Exit 2 | Context |
+|---|---|---|---|---|
+| `SessionStart` | source: `startup`, `resume`, `fork`, `compact` | `source`, `agent_type?`, `session_title?` | ignored | yes |
+| `UserPromptSubmit` | none | `prompt` | rejects the prompt | yes |
+| `PreToolUse` | tool name | see below | blocks the call | no |
+| `PermissionRequest` | permission action, such as `shell` | `tool_name` (the action), `tool_input.resources` | no decision | no |
+| `PostToolUse` | tool name | see below | sent to the model | yes |
+| `PostToolUseFailure` | tool name | see below | sent to the model | yes |
+| `Notification` | `permission_prompt`, `question_prompt` | see below | ignored | no |
+| `SubagentStart` | agent | `agent_id`, `agent_type` | ignored | yes |
+| `SubagentStop` | agent | `stop_hook_active`, `last_assistant_message?`, `agent_id`, `agent_type?` | continues the subagent | yes |
+| `Stop` | none | `stop_hook_active`, `last_assistant_message?`, `agent_type?` | continues the turn | yes |
+| `PreCompact` | not supported | none | prevents it, **and fails the turn** | no |
+
+These are informational: they cannot change anything.
+
+| Event | Matcher | Event-specific payload |
+|---|---|---|
+| `StopFailure` | error type | `error`, `error_details` |
+| `Interrupt` | `user`, `shutdown`, `superseded`, `inactivity` | `source` |
+| `PostCompact` | `auto`, `manual` | `trigger`, `compact_summary` |
+| `PostModelSwitch` | `provider/model` | `from_model?`, `to_model` |
+| `FileChanged` | file name, without its path | `file_path`, `event` (`add`, `change`, `unlink`) |
+| `ConfigChange` | none | none |
+| `CwdChanged` | none | `new_cwd` |
+| `Elicitation` | none | `elicitation_id`, `message`, `fields` |
+| `ElicitationResult` | `accept`, `cancel` | `elicitation_id`, `action`, `content?` |
+| `SessionEnd` | `deleted`, `archived` | `reason` |
+
+OpenCode-only events, also informational:
+
+| Event | Matcher | Event-specific payload |
+|---|---|---|
+| `SessionFork` | none | `parent_session_id` |
+| `SessionRename` | none | `title` |
+| `SessionRevert` | none | `message_id` |
+| `AgentSwitch` | new agent | `from_agent?`, `to_agent` |
+| `RetryScheduled` | error type | `attempt`, `retry_at`, `error`, `error_details` |
+| `SkillActivated` | skill name | `skill_id`, `skill_name` |
+| `BranchChanged` | branch | `branch?` |
+| `McpStatusChanged` | server | `mcp_server_name` |
+| `ShellStarted` | none | `shell_id`, `command` |
+| `ShellEnded` | none | `shell_id`, `command`, `status`, `exit_code?` |
+
+Every payload also has `hook_event_name` and `cwd`, and `session_id` when the
+event belongs to a session. A matcher on an event marked "none" is ignored.
+
+### Control output
+
+On exit 0, a hook can print one JSON object. These fields are read:
+
+```jsonc
+{
+  "decision": "block",            // UserPromptSubmit, PostToolUse(Failure), Stop, SubagentStop, PreCompact
+  "reason": "Run the tests first",
+  "hookSpecificOutput": {
+    "additionalContext": "...",   // events with "Context: yes"
+    "decision": { "behavior": "allow", "message": "..." } // PermissionRequest: allow or deny
+  }
+}
+```
+
+For `SessionStart` and `UserPromptSubmit`, plain text on stdout is added as
+context too. Added text is capped at 10,000 characters per event.
+`PermissionRequest` runs only when OpenCode would ask the user, so it cannot
+override a deny rule.
 
 ### Payload shape (stdin JSON, Claude Code style)
 
@@ -95,8 +151,9 @@ and runner, so it is testable without an SDK. The adapters only wire it to
 }
 ```
 
-`PostToolUse` adds `tool_response` (the tool result when completed, or
-`{ error: "..." }` when the call errored).
+`tool_use_id` is included in all tool events. `PostToolUse` adds `tool_response`
+and `PostToolUseFailure` adds `error`. A denied permission is also a
+`PostToolUseFailure`.
 
 ### Notification
 
@@ -137,14 +194,12 @@ equivalent, because the SDK exposes interactive prompts only as `form.created`.
   but it is a schema, not an `EventDomain` member — there is no verified
   `question.asked`-style contract to bind, so no separate question event is
   mapped.
-- `permission.replied`, `form.replied`, and `form.cancelled` are lifecycle
-  *resolutions*, not attention requests, so they are not mapped.
-- Arbitrary forms are **not** mapped to an `elicitation_dialog` type: the SDK
-  exposes no verified MCP elicitation contract.
+- `permission.replied` is a *resolution*, not an attention request, so it is not
+  mapped. Forms are also available through `Elicitation` / `ElicitationResult`.
 - Events fire when the request is **created**. This plugin implements no
   Claude Code notification delays, because the SDK delivers no "attention
   deadline" signal to wait on.
-- Hooks **never** approve a permission or answer a question. The adapter does
+- `Notification` hooks **never** approve a permission or answer a question. The adapter does
   not call `context.permission.reply` or any form-reply API, so it cannot act
   on the user's behalf.
 - A hook failure or timeout is reported to stderr (`[opencode-hooks] …`) and never
@@ -154,123 +209,19 @@ equivalent, because the SDK exposes interactive prompts only as `form.created`.
   capped over a long session. The same request ID under a different session is
   treated as a different notification.
 
-### Stop / SubagentStop (session completion)
+### Stop / SubagentStop
 
-A session completion is only a *completion* when several independent native
-signals line up. The plugin observes two channels:
+`Stop` runs when a root session is about to go idle, `SubagentStop` when a child
+session is. Both use the SDK's `experimental.idle` hook, which OpenCode awaits,
+so a hook can keep the turn going: on exit 2, `{"decision":"block"}` or
+`additionalContext`, the text is sent to the model and the session continues.
 
-1. `context.event.subscribe({ types: ["session.execution.started",
-   "session.execution.succeeded", "session.execution.failed",
-   "session.execution.interrupted"], signal })` — the **execution-round**
-   channel. Each event carries a native `id` plus a `durable` envelope with
-   `aggregateID`/`seq` (see `@opencode/client`'s generated types). The session
-   id is **not** an execution id, so two rounds inside one session are
-   distinguishable.
-2. `context.session.hook("experimental.idle", cb)` — the **eligibility**
-   channel. The payload is `SessionIdle` = `{ sessionID, background }`. The
-   hook runs when the Session finishes model work with no pending input, just
-   before it goes idle; it does **not** run after interruption, failure, or
-   control-only work, and it re-runs when a background notice (a child session,
-   a shell, a codemode job) wakes the session. It carries **no event id**.
-
-A completion is dispatched only when **all** of these hold for the same
-session:
-
-1. a `session.execution.started` event was observed (the round is open);
-2. the idle hook reported an **empty `background` array** for that round —
-   pending background work (child session, shell, codemode job, image, video)
-   suppresses the completion until it finishes and the session goes idle again;
-3. a `session.execution.succeeded` event was observed for that round;
-4. `context.session.get({ sessionID })` classifies the session — `parentID`
-   absent → root → `Stop`; set → child → `SubagentStop`; a failed lookup
-   skips the completion rather than guessing;
-5. the succeeded event has not been processed before (redeliveries are
-   deduplicated on the native event id, for every execution-event type).
-
-`failed` / `interrupted` events invalidate the round: no completion fires.
-Idle callbacks arrive without an event id, so they attach only to the round
-currently open for that session. An idle with no open round, or a succeeded
-with no recorded idle, cannot be correlated: the completion is **skipped** and
-the limitation is reported to stderr (`[opencode-hooks] …`). Timestamps and
-delays are never used to guess correlation. The idle callback never runs hook
-commands itself — only the `succeeded` event drives dispatch, so a completion
-is never executed from both native mechanisms.
-
-```json
-{
-  "hook_event_name": "Stop",
-  "session_id": "ses_...",
-  "cwd": "/path/to/project"
-}
-```
-
-`SubagentStop` adds `agent_type` when the SDK records one (`SessionInfo.agent`).
-A group's `matcher` is compiled against the event name — `Stop` for a root
-session, `SubagentStop` for a child session — **not** against a tool name.
-An omitted matcher, `""`, or a match-all expression (`*`, `**`) matches either.
-
-The root/child decision comes from `session.get`; the lookup is cached per
-session (bounded, 256 entries, oldest evicted). All per-session state (open
-round, idle eligibility, classification) and the seen-event dedupe set are
-bounded, so a long session cannot grow them without limit. Only a valid
-`session.execution.started` event allocates completion state; an idle,
-succeeded, failed, or interrupted event for a session with no open round does
-**not** create a cache entry, so unmatched events cannot evict an active
-execution round. Under legitimate capacity pressure — more than 256 sessions
-that each actually started an execution — the oldest state is evicted to make
-room; that is the only eviction path, and it is bounded by the configured
-capacity.
-
-#### Verified SDK contracts (`@opencode/plugin@2.6.6`)
-
-| Channel | Fires when | Contract |
-|---|---|---|
-| `session.execution.started/succeeded/failed/interrupted` | Each session execution round changes state. | `{ id: EventID, created, type, durable: { aggregateID, seq, version: 1 }, data: { sessionID } }`; `failed` adds `data.error`, `interrupted` adds `data.reason`. |
-| `session.hook("experimental.idle", cb)` | The Session finishes model work and has no pending input, just before it goes idle. Does **not** run after interruption, failure, or control-only work. | `SessionIdle` = `{ sessionID, background: SessionIdleBackground[] }` — kinds: `codemode`, `shell`, `subagent`, `image`, `video`. No event id. |
-
-Classification: `context.session.get({ sessionID })` → `SessionInfo.parentID?`
-(absent → root → `Stop`; set → child → `SubagentStop`).
-
-#### Informational behavior (no continuation, no blocking)
-
-Completion hooks are **informational only**. The SDK's only documented block
-lever is `execute.before` (the tool domain); a session hook cannot reject a
-lifecycle event. This plugin does **not** inject synthetic messages, resume
-sessions, or trigger model requests from a completion hook. Exit 2 reports
-unsupported completion blocking; other non-zero exits report failure; timeouts
-report timeout. The Session goes idle regardless of the hook's exit code.
-
-#### Limitations (documented, not invented)
-
-- The `experimental.idle` hook is marked **Experimental** by the SDK; its shape
-  may change.
-- **Delivery order is not guaranteed.** The idle hook and the event stream are
-  separate channels. If `succeeded` arrives before the idle callback (or before
-  the round's `started`), or an idle arrives with no open round, the plugin
-  **skips** the completion and reports the limitation — it never guesses with
-  timestamps or delays. In practice the observed order is `started` → idle →
-  `succeeded`, but the plugin treats any deviation as uncorrelated.
-- An idle hook does **not** fire after interruption, failure, or control-only
-  work — a failed or interrupted session produces no `Stop`/`SubagentStop`
-  (its round is invalidated anyway).
-- Background work suppresses the completion: while a child session or shell is
-  still pending, the idle `background` array is non-empty and no `Stop` fires.
-  The completion fires only once the background work finishes and the session
-  goes idle again with an empty array (then `succeeded` arrives).
-- **Exit 2 does not truly block.** The SDK's only documented block lever is
-  `execute.before` (the tool domain); a session hook cannot reject. Exit 2
-  from a completion hook is reported to stderr as unsupported completion
-  blocking. Everything else Claude Code does with a blocked Stop (stopping the
-  agent, returning control to the user) is **unsupported**.
-- A hook failure or timeout is reported to stderr (`[opencode-hooks] …`) and never
-  blocks the completion lifecycle, nor becomes an unhandled rejection.
-- Redelivered execution events are deduplicated on the native event `id`
-  (bounded set, 1000 keys, oldest evicted first), so a redelivery does not
-  re-run the completion hooks. The dedupe set is **bounded**: once 1000 keys
-  are held, the oldest is evicted, so a long session cannot grow it without
-  limit. The tradeoff is that a redelivery whose event id was already evicted
-  is treated as new — the set trades completeness for bounded memory, and the
-  capacity (1000) is chosen to exceed any realistic redelivery window.
+- After **8 continuations in a row** the session stops anyway. New input resets
+  the count. `stop_hook_active` is `true` while a turn is being continued; check
+  it to avoid loops.
+- Nothing runs while background work (a subagent, a shell) is pending. The hook
+  runs when that work finishes and the session goes idle again.
+- A failed session lookup or hook is reported and the session stops normally.
 
 ### Config gating
 
@@ -282,18 +233,15 @@ report timeout. The Session goes idle regardless of the hook's exit code.
   skipped.
 - Invalid config is reported to stderr (`[opencode-hooks] <path>: <message>`) and
   yields no hooks — it never crashes the host.
-- `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, and `SubagentStop` are
-  all wired. A config entry for any of them registers the corresponding
-  registration; a missing entry registers nothing for that event.
+- Every event is wired only when it has a config entry.
 
 ### Timeout policy (plugin policy)
 
 A hook that exceeds its `timeout` (default 10 s, cap 300 s) is killed (whole
 process tree) and classified `timeout`. For `PreToolUse`, **a timeout blocks
 the call** — same as exit 2. This mirrors Claude Code, where a hung hook stalls
-the tool call; it is a deliberate plugin policy, not an SDK feature. For
-`PostToolUse` a timeout is captured like any other non-success result and never
-affects the already-completed call.
+the tool call; it is a deliberate plugin policy, not an SDK feature. For every
+other event a timeout is reported and never blocks.
 
 ### Trust / trusted activation
 
@@ -361,27 +309,19 @@ Limitations:
 - This gate does **not** replace OpenCode's native permission system; it only
   decides whether this plugin registers hooks at all.
 
-The installed `@opencode/plugin` SDK exposes no trust signal and no
-input-mutation or feedback channel beyond throwing from `execute.before`, so
-the gate lives in this plugin and deliberately does not invent one or alter
-native permissions.
+The installed `@opencode/plugin` SDK exposes no trust signal, so the gate lives
+in this plugin.
 
 ### Transactional registration
 
-Registration is all-or-nothing across `PreToolUse`, `PostToolUse`,
-`Notification`, and `Stop`/`SubagentStop`. If a later registration fails after
-earlier ones succeeded, the earlier registrations are disposed and the original
-registration error is rethrown — a partially activated plugin is never left
-behind. Normal cleanup disposes **every** registration, attempting all of them
-even when one disposal throws, then surfaces the first disposal error.
-Notification disposal aborts the event subscription and waits for its loop to
-finish, so no hook starts after cleanup begins. Completion disposal aborts its
-execution-event subscription and waits for its loop to finish, disposes the
-idle registration, and clears all per-session state. A completion command that
-is **already running** when disposal begins is not interrupted: the runner's
-`AbortSignal` only gates the *start* of a command (and the timeout kill), so an
-in-flight command is allowed to finish on its own. Normal cleanup does not
-force-kill it; only a configured `timeout` will terminate it.
+Registration is all-or-nothing across every configured event. If one
+registration fails, the earlier ones are disposed and the original error is
+rethrown - a partially activated plugin is never left behind. Normal cleanup
+disposes **every** registration, attempting all of them even when one disposal
+throws, then surfaces the first disposal error. Disposal aborts the event
+subscriptions and waits for their loops, so no hook starts after cleanup begins.
+A command that is **already running** is allowed to finish; only its `timeout`
+terminates it.
 
 ### Security / trust limits
 
@@ -418,8 +358,7 @@ silently skipped.
 Schema rules (validated at load, with actionable per-path error messages):
 
 - Top level is `{ "hooks": { ... } }`; unknown keys inside `hooks` are
-  rejected. Events: `PreToolUse`, `PostToolUse`, `Notification`, `Stop`,
-  `SubagentStop`.
+  rejected, and then no hooks load. The events are listed under "Events".
 - Each event maps to an **array of hook groups**. Each group is
   `{ matcher?, matcherType?, hooks }`.
 - Each hook is `{ type: "command", command, timeout? }`. Only `type: "command"`
@@ -431,7 +370,8 @@ Schema rules (validated at load, with actionable per-path error messages):
 
 ## Matcher semantics (Phase 1.1 refinement)
 
-`matcher` is matched against the tool name, case-insensitively, as a **full string**.
+`matcher` is matched against the value listed for each event under "Events" (the
+tool name for tool events), case-insensitively, as a **full string**.
 
 | Pattern | `matcherType` | Meaning |
 |---|---|---|
@@ -470,25 +410,18 @@ concurrency, no parallelism.
   times out — later hooks do not run. The blocking feedback text (stderr
   first, then stdout) is carried back as the rejection reason. Non-blocking
   results (exit 0, other exits, errors) are collected but do not stop the run.
-- **`PostToolUse` / `Notification`**: every hook in every matching group runs
-  to completion; results are collected for reporting only. Even an exit 2
-  here does not stop the run — the tool (or notification) has already
-  finished, and these hooks are informational.
-- **`Stop` / `SubagentStop`**: same as PostToolUse/Notification — all matching
-  hooks run, nothing is blocked, the session goes idle regardless of exit
-  codes.
+- **Every other event**: all matching hooks run. Their context and block reasons
+  are joined, and for `PermissionRequest` one denial outweighs any approval.
 
 ## Exit codes and timeout behavior
 
-The runner maps each hook's outcome to a Claude Code-compatible result:
-
 | Exit / condition | Outcome | PreToolUse | Other events |
 |---|---|---|---|
-| exit 0 | `success` | allowed | informational |
-| exit 2 | `blocked` | **blocks the tool call** (callback throws; feedback = stderr, then stdout) | informational only |
-| any other nonzero exit | `failure` | reported, does not block | informational |
-| spawn error / non-serializable payload / killed by signal | `error` | reported, does not block | informational |
-| timeout | `timeout` | **blocks the tool call** (plugin policy) | informational |
+| exit 0 | `success` | allowed | stdout is read, see "Control output" |
+| exit 2 | `blocked` | **blocks the tool call** (feedback = stderr, then stdout) | see the "Exit 2" column under "Events" |
+| any other nonzero exit | `failure` | does not block | reported, does not block |
+| spawn error / non-serializable payload / killed by signal | `error` | does not block | reported, does not block |
+| timeout | `timeout` | **blocks the tool call** (plugin policy) | reported, does not block |
 
 Timeout policy (plugin policy, not an SDK feature):
 
@@ -513,7 +446,7 @@ npm test
 which runs, in the foreground with a 20 s per-test timeout:
 
 ```
-node --test --test-timeout=20000 --test-reporter=spec test/config.test.ts test/matcher.test.ts test/runner.test.ts test/sdk.test.ts
+node --test --test-timeout=20000 --test-reporter=spec test/config.test.ts test/matcher.test.ts test/runner.test.ts test/sdk.test.ts test/lifecycle.test.ts
 ```
 
 Type-checking needs `typescript` and `@types/node`; the plugin adds no
@@ -541,21 +474,21 @@ The hook config shape, payload shape, exit-code semantics, and matcher style
 are deliberately Claude Code-compatible, but this plugin is **not** a full
 Claude Code hooks implementation. Differences:
 
-- **Blocking surface.** Claude Code can block on several events; here only
-  `PreToolUse` can block a call (the SDK's only documented block lever is
-  `execute.before`). `PostToolUse`, `Notification`, `Stop`, and `SubagentStop`
-  are informational: exit 2 from them is reported, never enforced. A blocked
-  Stop in Claude Code (stop the agent, return control) has **no equivalent**
-  here — there is no synthetic continuation, no session resume, no injected
-  message.
-- **`question_prompt` is an OpenCode-specific extension.** Claude Code has no
-  question-notification type; the SDK exposes interactive prompts only as
-  `form.created`. There is no separate question event, no
-  `elicitation_dialog` mapping, and no notification delay semantics (the SDK
-  delivers no "attention deadline" signal).
-- **Hooks never act on the user's behalf.** The plugin never calls
-  `context.permission.reply` or any form-reply API; it cannot approve a
-  permission or answer a question.
+- **Unsupported events.** `Setup`, `UserPromptExpansion`, `PreSkillShellCommand`,
+  `PermissionDenied`, `PostToolBatch`, `MessageDisplay`, `TaskCreated`,
+  `TaskCompleted`, `TeammateIdle`, `InstructionsLoaded`, `DirectoryAdded`,
+  `WorktreeCreate`, `WorktreeRemove` and `PreModelSwitch` have no faithful
+  OpenCode equivalent. Configuring one is a config error, not a silent no-op.
+- **Control output.** Only the fields under "Control output" are read.
+  `PreToolUse` supports exit 2 but not the JSON `permissionDecision` or
+  `updatedInput` fields.
+- **Informational events.** `ConfigChange`, `Elicitation` and
+  `ElicitationResult` can block or answer in Claude Code; here they cannot.
+- **Timeouts are in milliseconds**; Claude Code uses seconds.
+- **`question_prompt` is an OpenCode-specific extension** of `Notification`, and
+  there are no notification delay semantics.
+- **Permissions.** Only a `PermissionRequest` hook you configure can decide a
+  permission, and only when the user would have been asked.
 - **Matcher semantics differ in one place:** nonempty patterns are regex by
   default here (see "Compatibility changes from Phase 1"), and matching is
   case-insensitive full-string.
@@ -569,30 +502,25 @@ Claude Code hooks implementation. Differences:
 
 ## Known limitations
 
-- **Completion hooks are informational and cannot block** — the SDK's only
-  documented block lever is `execute.before`. Exit 2 from a completion hook is
-  reported to stderr as unsupported completion blocking; the session goes idle
-  regardless.
-- **`experimental.idle` is marked Experimental** by the SDK; its shape may
-  change between releases.
-- **Delivery order between the idle hook and the event stream is not
-  guaranteed.** If `succeeded` arrives before the idle callback (or before the
-  round's `started`), or an idle arrives with no open round, the completion is
-  **skipped** and the limitation is reported to stderr — the plugin never
-  guesses correlation with timestamps or delays.
-- **No completion fires for failed/interrupted sessions.** The idle hook does
-  not run after interruption, failure, or control-only work, and the round is
-  invalidated anyway.
-- **Background work suppresses completions** until it finishes and the session
-  goes idle again with an empty `background` array.
-- **Bounded caches trade completeness for memory.** The per-session completion
-  state (256 entries) and the dedupe sets (1000 keys each, for notification
-  and completion events) evict oldest-first under pressure; a redelivery whose
-  event id was already evicted is treated as new. Only a valid
-  `session.execution.started` event allocates completion state, so unmatched
-  events cannot evict an active round.
-- **`question_prompt` maps only to `form.created`.** No verified
-  `question.asked`-style contract exists in the installed SDK.
+- **Rejected prompts show a generic error.** OpenCode 2.6.7 reports a prompt
+  blocked by `UserPromptSubmit` as `UnexpectedStatus: 500`. The hook's reason
+  goes to the server log.
+- **Blocking `PreCompact` fails the running turn**, because OpenCode has no way
+  to skip a compaction cleanly. An auto compaction means the context is full, so
+  the next turn will hit the same limit.
+- **`PreCompact` can run early**, for a summary OpenCode prepares ahead of time,
+  and is not told whether the compaction is manual or auto.
+- **`SessionEnd` fires only when a session is deleted or archived.** Closing
+  OpenCode does not fire it.
+- **`experimental.idle` and `experimental.step` are marked experimental** by the
+  SDK and may change between releases. `Stop`, `SubagentStop` and all context
+  injection depend on them.
+- **No `Stop` fires for failed or interrupted turns.** Use `StopFailure` and
+  `Interrupt`.
+- **`SessionStart` is tracked in memory.** After the plugin reloads, a session
+  that was already open reports `resume` on its next turn.
+- **Bounded caches trade completeness for memory.** Per-session state (256
+  sessions) and dedupe sets (1000 keys) evict oldest-first.
 - **Timeout behavior for PreToolUse is plugin policy**, not an SDK feature.
 - **The trust gate is user-owned, not a sandbox.** The trust file is only as
   trustworthy as your user account; it does not replace OpenCode's native
@@ -604,45 +532,36 @@ Validation here is **unit-level**: the full test suite and the strict
 TypeScript check. Native OpenCode integration was verified separately through
 the host CLI (see "Native integration validation" below).
 
-- **Windows 11, Node 24:** full unit-test suite (**139 tests**) and
+- **Windows 11, Node 24:** full unit-test suite (**161 tests**) and
   `tsc --noEmit` pass, including the process-tree timeout test. The test
   proves the grandchild really started (it marks itself before its work),
   watches past the grandchild's completion time, and has a negative control:
-  run without a timeout, the same fixture *does* finish its work. Weakening
-  the kill to shell-only was also confirmed to make that test fail, so it is
-  not vacuous.
-- **Linux (Docker), Node 24:** the same full unit-test suite (**139 tests**)
-  passes, including the POSIX process-group timeout path
-  (`detached` + `kill(-pgid, SIGKILL)`). Strict `tsc --noEmit` passes as well.
-  This is **unit-test validation only** — it exercises `src/runner.ts` and the
-  SDK adapters against fake contexts, not the native OpenCode host.
-- **OpenCode CLI 2.6.7 / `@opencode/plugin@2.6.6` (native integration):**
-  - `PreToolUse` and `PostToolUse` verified through native integration
-    scenarios (real tool calls through the host).
-  - `Stop` and `SubagentStop` verified using correlated native lifecycle
-    events.
-  - `Notification` verified interactively: `permission_prompt` (one request →
-    one marker) and `question_prompt` (two intentional requests → two markers).
-  - Explicit trusted-project activation and transactional registration /
-    subscription cleanup verified.
+  run without a timeout, the same fixture *does* finish its work.
+- **Linux, Node 24:** the unit-test suite runs in CI on every pull request,
+  including the POSIX process-group timeout path.
+- **OpenCode CLI 2.6.7 / `@opencode/plugin@2.6.6` (native integration, Windows,
+  against a scripted local model):**
+  - Context reached the model from `SessionStart` (startup, resume, compact),
+    `UserPromptSubmit`, `SubagentStart`, `PostToolUse` and `PostToolUseFailure`.
+  - `UserPromptSubmit` rejected a prompt, `PermissionRequest` allowed and denied
+    a call, `PreCompact` prevented an auto compaction, and `Stop` and
+    `SubagentStop` continued the turn.
+  - `PreToolUse`, `PostCompact`, `StopFailure` and `SessionRename` ran.
+  - `Notification` was verified interactively for both of its types.
+  - **Unit tests only:** the `fork` source of `SessionStart` and every other
+    bus event. Their payloads follow the SDK type declarations.
 
 ## Validation
 
-Unit-level (reproducible):
-
 ```
 npm test
-# 139 tests, 139 pass, 0 fail, 0 skipped
+# 161 tests, 161 pass, 0 fail, 0 skipped
 
 npm run typecheck
 # exits 0 (clean, local TypeScript devDependency)
 ```
 
-Native integration (OpenCode CLI 2.6.7) — recorded, not scripted in this repo:
-PreToolUse/PostToolUse native scenarios; Stop/SubagentStop correlated
-lifecycle events; Notification permission_prompt and question_prompt
-interactive checks; trusted-project activation and registration cleanup. See
-"Verified platforms" for the exact scope of each.
+The native integration checks are recorded above, not scripted in this repo.
 
 ## Development notes
 

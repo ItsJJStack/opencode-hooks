@@ -1,0 +1,33 @@
+{
+  "name": "@itsjjstack/opencode-hooks",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=20000 --test-reporter=spec test/config.test.ts test/matcher.test.ts test/runner.test.ts test/sdk.test.ts test/lifecycle.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "npm test"
+  },
+  "files": [
+    "index.ts",
+    "src/",
+    "README.md",
+    "CHANGELOG.md",
+    "VERSIONING.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "2.6.6"
+  },
+  "peerDependencies": {
+    "effect": "^4.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

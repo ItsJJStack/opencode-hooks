@@ -1,0 +1,92 @@
+name: Publish to npm
+
+# Publishes @itsjjstack/opencode-hooks to npm whenever changes land on main
+# (i.e. after a pull request is merged), then tags the release as v<version>
+# (e.g. v0.1.0) and creates the GitHub Release for that tag, with the matching
+# CHANGELOG.md section as the release body. Requires repo secret NPM_TOKEN with
+# permission to publish the @itsjjstack scope. The workflow token (GITHUB_TOKEN)
+# is allowed to push the tag and create the release because it is created by the
+# same workflow run.
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed to push the tag and create the GitHub release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so tag creation/push is reliable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org # makes npm read NODE_AUTH_TOKEN
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Publish
+        run: |
+          SPEC="$(node -p "const p = require('./package.json'); p.name + '@' + p.version")"
+          if [ -n "$(npm view "$SPEC" version 2>/dev/null)" ]; then
+            echo "$SPEC is already on npm; skipping publish."
+            exit 0
+          fi
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Tag release
+        run: |
+          VERSION="v$(node -p "require('./package.json').version")"
+          if git rev-parse "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "Tag $VERSION already exists; skipping."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$VERSION"
+          git push origin "$VERSION"
+
+      - name: Create GitHub release
+        run: |
+          VERSION="v$(node -p "require('./package.json').version")"
+          # The release is only created when the tag was pushed by this run.
+          # The Tag step above skips when the tag already exists, so check the
+          # remote: a tag that was already there means a previous run created it.
+          if ! git ls-remote --tags origin "refs/tags/$VERSION" | grep -q .; then
+            echo "Tag $VERSION is not on the remote; skipping release creation."
+            exit 0
+          fi
+          # Idempotent: if a previous run already created the release, skip.
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; skipping."
+            exit 0
+          fi
+          # Release body = this version's CHANGELOG.md section (from its heading
+          # up to the next version heading). Keep a trailing blank line so the
+          # file ends cleanly.
+          VERSION_NUM="${VERSION#v}"
+          awk -v ver="$VERSION_NUM" '
+            /^## \[/ {
+              if ($0 ~ ("\\[" ver "\\]")) { capture = 1 }
+              else if (capture) { exit }
+            }
+            capture { print }
+            END { if (capture && !last_blank) print "" }
+            { last_blank = ($0 == "") }
+          ' CHANGELOG.md > release_body.md
+          gh release create "$VERSION" --title "$VERSION" --notes-file release_body.md
+        env:
+          GH_TOKEN: ${{ github.token }}

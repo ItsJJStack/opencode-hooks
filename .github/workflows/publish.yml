@@ -25,6 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          registry-url: https://registry.npmjs.org # makes npm read NODE_AUTH_TOKEN
 
       - name: Install dependencies
         run: npm ci
@@ -35,18 +36,14 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Check npm auth (diagnostic)
-        run: |
-          # Confirm the token is usable without publishing. Only the prefix and
-          # length are printed (non-sensitive); the full token stays masked.
-          echo "token length: ${#NODE_AUTH_TOKEN}"
-          echo "token prefix: ${NODE_AUTH_TOKEN:0:4}"
-          npm whoami --registry=https://registry.npmjs.org/ || true
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
       - name: Publish
-        run: npm publish --access public
+        run: |
+          SPEC="$(node -p "const p = require('./package.json'); p.name + '@' + p.version")"
+          if [ -n "$(npm view "$SPEC" version 2>/dev/null)" ]; then
+            echo "$SPEC is already on npm; skipping publish."
+            exit 0
+          fi
+          npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 

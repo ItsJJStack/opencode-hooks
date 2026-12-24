@@ -30,4 +30,4 @@ SemVer treats `0.x` as initial development. The API may change. Our convention i
 - Use the bare version in `package.json` and the lockfile; prefix Git tags with `v` (for example `v0.1.0`). Record the tag and commit for each published version in the [changelog](CHANGELOG.md).
 - The publish workflow creates and pushes the `v<version>` tag automatically after a successful npm publish on `main`; if the tag already exists (a version was merged twice), it skips tagging instead of failing.
 - Never replace a published version or move its tag; npm does not allow re-publishing. Publish corrections under a new version.
-- Before publishing, confirm the version in `package.json` differs from the last published one (`npm view @itsjjstack/opencode-hooks version`); the CI publish fails on `EPUBLISHCONFLICT` otherwise.
+- Before publishing, confirm the version in `package.json` differs from the last published one (`npm view @itsjjstack/opencode-hooks version`); the workflow skips the npm publish otherwise.

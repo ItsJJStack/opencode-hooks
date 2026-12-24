@@ -510,6 +510,9 @@ Claude Code hooks implementation. Differences:
   the next turn will hit the same limit.
 - **`PreCompact` can run early**, for a summary OpenCode prepares ahead of time,
   and is not told whether the compaction is manual or auto.
+- **`FileChanged` covers only files OpenCode itself watches**, such as
+  `.git/HEAD`. Editing an ordinary project file does not fire it; use
+  `PostToolUse` with an `edit|write|patch` matcher for files the agent changes.
 - **`SessionEnd` fires only when a session is deleted or archived.** Closing
   OpenCode does not fire it.
 - **`experimental.idle` and `experimental.step` are marked experimental** by the

@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-12-22
+## [0.1.0] - 2026-12-24
 
 First public release of **OpenCode Hooks** (`@itsjjstack/opencode-hooks`): a Claude Code-compatible hooks implementation for the OpenCode plugin SDK.
 
